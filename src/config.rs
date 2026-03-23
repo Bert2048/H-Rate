@@ -3,10 +3,10 @@ use std::path::PathBuf;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Config {
-    /// Ordered list of IANA timezone names to show as cards.
-    #[serde(default = "default_clocks")]
-    pub clocks: Vec<String>,
-    /// Saved window positions keyed by IANA tz name: [x, y] in screen pixels.
+    /// Ordered list of Yahoo Finance symbols to display as rate cards.
+    #[serde(default = "default_pairs")]
+    pub pairs: Vec<String>,
+    /// Saved window positions keyed by symbol: [x, y] in screen pixels.
     #[serde(default)]
     pub positions: HashMap<String, [f32; 2]>,
     /// Card background opacity 0.0–1.0 (default 0.70).
@@ -18,24 +18,17 @@ fn default_opacity() -> f32 {
     0.70
 }
 
-fn default_clocks() -> Vec<String> {
-    [
-        "Asia/Shanghai",
-        "America/New_York",
-        "Europe/London",
-        "America/Edmonton",
-        "America/Los_Angeles",
-        "Asia/Tokyo",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect()
+fn default_pairs() -> Vec<String> {
+    ["BTC-USD", "ETH-USD", "USDCNY=X", "EURUSD=X"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            clocks: default_clocks(),
+            pairs: default_pairs(),
             positions: HashMap::new(),
             opacity: default_opacity(),
         }
@@ -43,7 +36,11 @@ impl Default for Config {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("timezone-tool").join("config.toml"))
+    dirs::config_dir().map(|d| d.join("h-rate").join("config.toml"))
+}
+
+pub fn cache_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("h-rate").join("rate-cache.json"))
 }
 
 pub fn load() -> Config {

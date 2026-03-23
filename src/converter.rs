@@ -1,38 +1,34 @@
-use chrono::{Local, NaiveDate, Offset, TimeZone};
-use chrono_tz::Tz;
+use std::collections::HashMap;
+
 use egui::{FontId, RichText, Ui};
 
-use crate::{colors, helpers::fmt_offset, picker::TzPickerTarget};
+use crate::{colors, rate};
 
 // ── ConverterState ────────────────────────────────────────────────────────────
 
+/// Currency converter using the USD bridge.
+///
+/// Each pair's "amount" is in its non-USD currency:
+/// - BTC-USD (usd_is_quote=true):  amount in BTC  → `usd = amount × price`
+/// - USDCNY=X (usd_is_quote=false): amount in CNY → `usd = amount / price`
+/// - EURUSD=X (usd_is_quote=true): amount in EUR  → `usd = amount × price`
+///
+/// Cross-rate: From → USD → To.
 pub struct ConverterState {
-    pub from_tz: String,
-    pub to_tz: String,
-    year: String,
-    month: String,
-    day: String,
-    hour: String,
-    minute: String,
-    second: String,
+    pub from_symbol: String,
+    pub to_symbol: String,
+    amount_str: String,
     result: Option<String>,
     error: Option<String>,
-    /// Run an initial conversion on first draw so the result field is not empty.
     initialized: bool,
 }
 
 impl Default for ConverterState {
     fn default() -> Self {
-        let now = Local::now();
         Self {
-            from_tz: "Asia/Shanghai".to_string(),
-            to_tz: "America/New_York".to_string(),
-            year: now.format("%Y").to_string(),
-            month: now.format("%m").to_string(),
-            day: now.format("%d").to_string(),
-            hour: now.format("%H").to_string(),
-            minute: now.format("%M").to_string(),
-            second: now.format("%S").to_string(),
+            from_symbol: "BTC-USD".to_string(),
+            to_symbol: "USDCNY=X".to_string(),
+            amount_str: "1".to_string(),
             result: None,
             error: None,
             initialized: false,
@@ -42,108 +38,133 @@ impl Default for ConverterState {
 
 impl ConverterState {
     /// Draw the converter widget.
-    ///
-    /// Returns `Some(target)` when the user clicks a timezone button and wants
-    /// to open the timezone picker for that field. The caller is responsible for
-    /// creating and showing the picker, then calling `set_from_tz` / `set_to_tz`
-    /// with the chosen value.
-    pub fn draw(&mut self, ui: &mut Ui) -> Option<TzPickerTarget> {
+    /// `rates` is the current rate snapshot from the app.
+    pub fn draw(&mut self, ui: &mut Ui, rates: &HashMap<String, rate::RateEntry>) {
         if !self.initialized {
             self.initialized = true;
-            self.do_convert();
+            self.do_convert(rates);
         }
-
-        let mut open_picker: Option<TzPickerTarget> = None;
 
         ui.add_space(4.0);
 
-        // FROM
+        // FROM dropdown
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("From:").font(FontId::monospace(10.0)).color(colors::DIM),
             );
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(&self.from_tz)
-                            .font(FontId::monospace(10.0))
-                            .color(colors::PRIMARY),
-                    )
-                    .frame(false),
+            let mut symbols: Vec<String> = rates.keys().cloned().collect();
+            symbols.sort();
+            egui::ComboBox::from_id_salt("conv_from")
+                .selected_text(
+                    RichText::new(&self.from_symbol)
+                        .font(FontId::monospace(10.0))
+                        .color(colors::PRIMARY),
                 )
-                .clicked()
-            {
-                open_picker = Some(TzPickerTarget::ConverterFrom);
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for sym in &symbols {
+                        ui.selectable_value(
+                            &mut self.from_symbol,
+                            sym.clone(),
+                            RichText::new(sym)
+                                .font(FontId::monospace(10.0))
+                                .color(colors::DIM),
+                        );
+                    }
+                });
+        });
+
+        ui.add_space(2.0);
+
+        // AMOUNT
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Amount:").font(FontId::monospace(10.0)).color(colors::DIM),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.amount_str)
+                    .desired_width(90.0)
+                    .font(FontId::monospace(11.0)),
+            );
+            if resp.changed() {
+                self.result = None;
+                self.error = None;
             }
         });
 
         ui.add_space(2.0);
 
-        // Date fields
+        // TO dropdown
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Date:").font(FontId::monospace(10.0)).color(colors::DIM),
+                RichText::new("   To:").font(FontId::monospace(10.0)).color(colors::DIM),
             );
-            time_field(ui, &mut self.year, 4, "YYYY");
-            ui.label(RichText::new("-").font(FontId::monospace(10.0)).color(colors::GHOST));
-            time_field(ui, &mut self.month, 2, "MM");
-            ui.label(RichText::new("-").font(FontId::monospace(10.0)).color(colors::GHOST));
-            time_field(ui, &mut self.day, 2, "DD");
-        });
-
-        // Time fields
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Time:").font(FontId::monospace(10.0)).color(colors::DIM),
-            );
-            time_field(ui, &mut self.hour, 2, "HH");
-            ui.label(RichText::new(":").font(FontId::monospace(10.0)).color(colors::GHOST));
-            time_field(ui, &mut self.minute, 2, "MM");
-            ui.label(RichText::new(":").font(FontId::monospace(10.0)).color(colors::GHOST));
-            time_field(ui, &mut self.second, 2, "SS");
-        });
-
-        ui.add_space(2.0);
-
-        // TO
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("  To:").font(FontId::monospace(10.0)).color(colors::DIM),
-            );
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(&self.to_tz)
-                            .font(FontId::monospace(10.0))
-                            .color(colors::PRIMARY),
-                    )
-                    .frame(false),
+            let mut symbols: Vec<String> = rates.keys().cloned().collect();
+            symbols.sort();
+            egui::ComboBox::from_id_salt("conv_to")
+                .selected_text(
+                    RichText::new(&self.to_symbol)
+                        .font(FontId::monospace(10.0))
+                        .color(colors::PRIMARY),
                 )
-                .clicked()
-            {
-                open_picker = Some(TzPickerTarget::ConverterTo);
-            }
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    for sym in &symbols {
+                        ui.selectable_value(
+                            &mut self.to_symbol,
+                            sym.clone(),
+                            RichText::new(sym)
+                                .font(FontId::monospace(10.0))
+                                .color(colors::DIM),
+                        );
+                    }
+                });
         });
 
         ui.add_space(6.0);
 
-        if ui
-            .add(
+        // Check data availability
+        let from_ready =
+            rates.get(&self.from_symbol).map(|e| e.price > 0.0).unwrap_or(false);
+        let to_ready =
+            rates.get(&self.to_symbol).map(|e| e.price > 0.0).unwrap_or(false);
+        let data_ready = from_ready && to_ready;
+
+        if data_ready {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("  Convert  ")
+                            .font(FontId::monospace(10.0))
+                            .color(colors::PRIMARY),
+                    )
+                    .frame(true),
+                )
+                .clicked()
+            {
+                self.do_convert(rates);
+            }
+        } else {
+            ui.add_enabled(
+                false,
                 egui::Button::new(
                     RichText::new("  Convert  ")
                         .font(FontId::monospace(10.0))
-                        .color(colors::PRIMARY),
+                        .color(colors::GHOST),
                 )
                 .frame(true),
-            )
-            .clicked()
-        {
-            self.do_convert();
+            );
         }
 
         ui.add_space(6.0);
 
-        if let Some(result) = &self.result {
+        if !data_ready {
+            ui.label(
+                RichText::new("waiting for data...")
+                    .font(FontId::monospace(10.0))
+                    .color(colors::GHOST),
+            );
+        } else if let Some(result) = &self.result {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Result:")
@@ -155,77 +176,57 @@ impl ConverterState {
                 );
             });
         }
-        if let Some(err) = &self.error {
-            ui.label(RichText::new(err).font(FontId::monospace(10.0)).color(colors::ERROR));
-        }
 
-        open_picker
+        if let Some(err) = &self.error {
+            ui.label(
+                RichText::new(err).font(FontId::monospace(10.0)).color(colors::ERROR),
+            );
+        }
     }
 
-    fn do_convert(&mut self) {
+    fn do_convert(&mut self, rates: &HashMap<String, rate::RateEntry>) {
         self.result = None;
         self.error = None;
 
-        let parse_u32 = |s: &str, name: &str| -> Result<u32, String> {
-            s.trim().parse::<u32>().map_err(|_| format!("Invalid {name}: '{s}'"))
-        };
-
-        let result = (|| -> Result<String, String> {
-            let year = self.year.trim().parse::<i32>().map_err(|_| "Invalid year")?;
-            let month = parse_u32(&self.month, "month")?;
-            let day = parse_u32(&self.day, "day")?;
-            let hour = parse_u32(&self.hour, "hour")?;
-            let minute = parse_u32(&self.minute, "minute")?;
-            let second = parse_u32(&self.second, "second")?;
-
-            let naive = NaiveDate::from_ymd_opt(year, month, day)
-                .and_then(|d| d.and_hms_opt(hour, minute, second))
-                .ok_or("Invalid date/time values")?;
-
-            let from_tz: Tz = self
-                .from_tz
+        let outcome = (|| -> Result<String, String> {
+            let amount: f64 = self
+                .amount_str
+                .trim()
                 .parse()
-                .map_err(|_| format!("Unknown timezone: {}", self.from_tz))?;
-            let to_tz: Tz = self
-                .to_tz
-                .parse()
-                .map_err(|_| format!("Unknown timezone: {}", self.to_tz))?;
+                .map_err(|_| format!("invalid amount: '{}'", self.amount_str))?;
 
-            let from_dt = from_tz
-                .from_local_datetime(&naive)
-                .single()
-                .ok_or("Ambiguous or invalid local time (DST transition)")?;
+            let from = rates
+                .get(&self.from_symbol)
+                .ok_or_else(|| format!("no data for {}", self.from_symbol))?;
+            let to = rates
+                .get(&self.to_symbol)
+                .ok_or_else(|| format!("no data for {}", self.to_symbol))?;
 
-            let to_dt = from_dt.with_timezone(&to_tz);
-            let offset_str = fmt_offset(to_dt.offset().fix().local_minus_utc());
-            Ok(format!(
-                "{}  {}  {}",
-                to_dt.format("%Y-%m-%d"),
-                to_dt.format("%H:%M"),
-                offset_str
-            ))
+            if from.price == 0.0 || to.price == 0.0 {
+                return Err("rate not loaded yet".to_string());
+            }
+
+            // Step 1: amount of from's non-USD currency → USD
+            let usd = if from.usd_is_quote {
+                amount * from.price // e.g. 1 BTC × 67340 = 67340 USD
+            } else {
+                amount / from.price // e.g. 712 CNY / 7.12 = 100 USD
+            };
+
+            // Step 2: USD → to's non-USD currency
+            let result_amount = if to.usd_is_quote {
+                usd / to.price // e.g. 108 USD / 1.08 = 100 EUR
+            } else {
+                usd * to.price // e.g. 100 USD × 7.12 = 712 CNY
+            };
+
+            let to_currency = rate::non_usd_currency(to);
+            Ok(format!("{} {to_currency}", rate::fmt_price(result_amount)))
         })();
 
-        match result {
+        match outcome {
             Ok(s) => self.result = Some(s),
             Err(e) => self.error = Some(e),
         }
-    }
-}
-
-// ── Widget helper ─────────────────────────────────────────────────────────────
-
-/// Small fixed-width numeric input field that strips non-digit characters.
-fn time_field(ui: &mut Ui, value: &mut String, max_chars: usize, hint: &str) {
-    let desired_width = max_chars as f32 * 11.0 + 12.0;
-    let response = ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(desired_width)
-            .hint_text(hint)
-            .font(FontId::monospace(11.0)),
-    );
-    if response.changed() {
-        value.retain(|c| c.is_ascii_digit());
-        value.truncate(max_chars);
     }
 }

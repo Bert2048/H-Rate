@@ -1,53 +1,114 @@
-use chrono::{DateTime, Datelike};
-use chrono_tz::Tz;
-use egui::{FontId, RichText};
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Instant;
+
+use egui::{FontId, RichText};
 
 use crate::{
-    clock::{self, ClockEntry, CARD_GAP, CARD_H, CARD_W},
+    clock::{self, RateCard, CARD_GAP, CARD_H, CARD_W},
     colors,
     config,
     converter::ConverterState,
-    helpers::city_name,
-    picker::{TzPickerState, TzPickerTarget},
+    rate::{self, RateMap},
 };
 
-// ── TimeZoneApp ───────────────────────────────────────────────────────────────
+// ── Settings tab ──────────────────────────────────────────────────────────────
 
-pub struct TimeZoneApp {
-    clocks: Vec<ClockEntry>,
+#[derive(PartialEq)]
+enum SettingsTab {
+    Pairs,
+    Converter,
+    Appearance,
+}
+
+// ── Validate-on-add ───────────────────────────────────────────────────────────
+
+struct PendingValidation {
+    symbol: String,
+    rx: std::sync::mpsc::Receiver<bool>,
+}
+
+// ── HRateApp ──────────────────────────────────────────────────────────────────
+
+pub struct HRateApp {
+    /// Local copy of the pairs list (source of truth for config).
+    pairs: Vec<String>,
+    /// Shared with the background poller thread.
+    pairs_arc: Arc<Mutex<Vec<String>>>,
+    /// Shared rate data updated by the poller.
+    rates: RateMap,
+    /// Local snapshot refreshed via `try_lock` each frame.
+    rates_snapshot: HashMap<String, rate::RateEntry>,
+    /// Stop flag for the poller thread.
+    poller_stop: Arc<AtomicBool>,
+    /// Handle to join the poller on drop.
+    poller_handle: Option<std::thread::JoinHandle<()>>,
+    /// In-flight symbol validation (validate-on-add).
+    pending_validation: Option<PendingValidation>,
+    /// Input buffer for the "add pair" text field.
+    new_pair_input: String,
+    /// Validation error with timestamp for auto-dismiss after 3 s.
+    validation_error: Option<(String, Instant)>,
     show_settings: bool,
-    picker: Option<TzPickerState>,
+    active_tab: SettingsTab,
     converter: ConverterState,
-    /// Saved window positions per tz_name (loaded from config, updated on drag).
+    /// Saved window positions per symbol.
     positions: HashMap<String, egui::Pos2>,
-    /// Cards that have had `with_position()` applied this session.
-    /// Separate from `positions` so OS-managed dragging is not overridden.
+    /// Symbols that have had `with_position()` applied this session.
     shown: HashSet<String>,
-    /// Card background opacity 0.0–1.0.
     opacity: f32,
-    /// True when state changed and config needs re-saving.
     config_dirty: bool,
-    /// Quit requested from settings or tray — applied at end of frame.
     want_quit: bool,
-    /// Tray menu item IDs for event matching.
     quit_id: String,
     settings_id: String,
 }
 
-impl TimeZoneApp {
+impl HRateApp {
     pub fn new(quit_id: String, settings_id: String) -> Self {
         let cfg = config::load();
-        let clocks = cfg.clocks.iter().map(|s| ClockEntry::new(s)).collect();
+
+        // Pre-populate rates from cache so cards show stale data immediately
+        let cached = rate::load_cache();
+        let mut rates_map = HashMap::new();
+        for sym in &cfg.pairs {
+            let entry = cached
+                .get(sym)
+                .cloned()
+                .unwrap_or_else(|| rate::RateEntry::placeholder(sym));
+            rates_map.insert(sym.clone(), entry);
+        }
+
+        let rates: RateMap = Arc::new(Mutex::new(rates_map));
+        let rates_snapshot = rates.lock().unwrap().clone();
+        let pairs_arc = Arc::new(Mutex::new(cfg.pairs.clone()));
+        let poller_stop = Arc::new(AtomicBool::new(false));
+        let poller_handle = rate::start_poller(
+            pairs_arc.clone(),
+            rates.clone(),
+            poller_stop.clone(),
+        );
+
         let positions = cfg
             .positions
             .iter()
             .map(|(k, &[x, y])| (k.clone(), egui::pos2(x, y)))
             .collect();
+
         Self {
-            clocks,
+            pairs: cfg.pairs,
+            pairs_arc,
+            rates,
+            rates_snapshot,
+            poller_stop,
+            poller_handle: Some(poller_handle),
+            pending_validation: None,
+            new_pair_input: String::new(),
+            validation_error: None,
             show_settings: false,
-            picker: None,
+            active_tab: SettingsTab::Pairs,
             converter: ConverterState::default(),
             positions,
             shown: HashSet::new(),
@@ -60,106 +121,243 @@ impl TimeZoneApp {
     }
 
     fn save_config(&mut self) {
-        let positions = self
-            .positions
-            .iter()
-            .map(|(k, p)| (k.clone(), [p.x, p.y]))
-            .collect();
+        let positions =
+            self.positions.iter().map(|(k, p)| (k.clone(), [p.x, p.y])).collect();
         config::save(&config::Config {
-            clocks: self.clocks.iter().map(|c| c.tz_name.clone()).collect(),
+            pairs: self.pairs.clone(),
             positions,
             opacity: self.opacity,
         });
         self.config_dirty = false;
     }
 
+    /// Compute the card display strings and colors for a rate entry.
+    ///
+    /// State matrix:
+    /// ```text
+    /// loading:          price == 0   → "──────" GHOST, "···" GHOST
+    /// offline recent:   stale, age ≤ 24h → price DIM, "offline" GHOST
+    /// offline stale:    stale, age > 24h → price extra_dim(DIM,0.40), "offline" GHOST
+    /// live:             not stale    → price PRIMARY, change% GREEN/RED/GHOST
+    /// ```
+    fn card_display(
+        entry: &rate::RateEntry,
+    ) -> (String, egui::Color32, String, egui::Color32) {
+        let age = rate::unix_now().saturating_sub(entry.last_updated);
+        const DAY_SECS: u64 = 86_400;
+
+        if entry.price == 0.0 {
+            // Loading — no data yet
+            return (
+                "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}".to_string(),
+                colors::GHOST,
+                "\u{00B7}\u{00B7}\u{00B7}".to_string(),
+                colors::GHOST,
+            );
+        }
+
+        if entry.stale {
+            let price_color = if age > DAY_SECS {
+                colors::extra_dim(colors::DIM, 0.40)
+            } else {
+                colors::DIM
+            };
+            return (
+                rate::fmt_price(entry.price),
+                price_color,
+                "offline".to_string(),
+                colors::GHOST,
+            );
+        }
+
+        (
+            rate::fmt_price(entry.price),
+            colors::PRIMARY,
+            rate::fmt_change_pct(entry.change_pct),
+            rate::change_pct_color(entry.change_pct),
+        )
+    }
+
     // ── Settings panel ────────────────────────────────────────────────────────
     //
-    //  ─── CITIES ──────────────────────────────
-    //   [✕] Shanghai   (Asia/Shanghai)
-    //   [✕] New York   (America/New_York)
-    //   [⊕  Add Timezone]
+    //  [ PAIRS ]  [ CONVERTER ]  [ APPEARANCE ]
+    //  ──────────────────────────────────────────
+    //  (tab content)
     //
-    //  ─── APPEARANCE ──────────────────────────
-    //   Opacity  [━━━━━━━━━━━] 0.70
-    //
-    //  ─── CONVERTER ───────────────────────────
-    //   From: [Asia/Shanghai]
-    //   Date: [2026]-[03]-[20]  Time: [10]:[16]:[00]
-    //   To:   [America/New_York]
-    //         [Convert]
-    //   Result: 2026-03-20  22:16  -04:00
-    //
-    //  ─────────────────────────────────────────
+    //  ──────────────────────────────────────────
     //  [ Quit ]
 
     fn draw_settings_ui(&mut self, ui: &mut egui::Ui) {
-        // ── CITIES ────────────────────────────────────────────────────────────
-        ui.label(
-            RichText::new("CITIES").font(FontId::monospace(9.0)).color(colors::GHOST),
-        );
-        ui.add(egui::Separator::default().spacing(6.0));
-
-        let mut remove_idx: Option<usize> = None;
-        for (i, clock) in self.clocks.iter().enumerate() {
-            ui.horizontal(|ui| {
+        // ── Tab bar ───────────────────────────────────────────────────────────
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (SettingsTab::Pairs, "PAIRS"),
+                (SettingsTab::Converter, "CONVERTER"),
+                (SettingsTab::Appearance, "APPEARANCE"),
+            ] {
+                let active = self.active_tab == tab;
+                let color = if active { colors::PRIMARY } else { colors::DIM };
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("\u{2715}")
-                                .font(FontId::monospace(9.0))
-                                .color(colors::GHOST),
+                            RichText::new(label).font(FontId::monospace(9.0)).color(color),
                         )
-                        .frame(false),
+                        .frame(active),
                     )
                     .clicked()
                 {
-                    remove_idx = Some(i);
+                    self.active_tab = tab;
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(city_name(&clock.tz_name))
-                        .font(FontId::monospace(11.0))
-                        .color(colors::PRIMARY),
-                );
-                ui.label(
-                    RichText::new(format!("({})", clock.tz_name))
-                        .font(FontId::monospace(9.0))
-                        .color(colors::GHOST),
-                );
-            });
-            ui.add_space(2.0);
+            }
+        });
+
+        ui.add(egui::Separator::default().spacing(6.0));
+        ui.add_space(2.0);
+
+        match self.active_tab {
+            SettingsTab::Pairs => self.draw_pairs_tab(ui),
+            SettingsTab::Converter => self.draw_converter_tab(ui),
+            SettingsTab::Appearance => self.draw_appearance_tab(ui),
         }
 
-        if let Some(idx) = remove_idx {
-            let tz = self.clocks.remove(idx).tz_name;
-            self.positions.remove(&tz);
-            self.config_dirty = true;
-        }
+        ui.add_space(16.0);
+        ui.add(egui::Separator::default().spacing(6.0));
 
-        ui.add_space(4.0);
+        // ── Quit ──────────────────────────────────────────────────────────────
         if ui
             .add(
                 egui::Button::new(
-                    RichText::new("\u{2795}  Add Timezone")
-                        .font(FontId::monospace(10.0))
-                        .color(colors::DIM),
+                    RichText::new("Quit").font(FontId::monospace(10.0)).color(colors::ERROR),
                 )
-                .frame(false),
+                .frame(true),
             )
             .clicked()
         {
-            self.picker = Some(TzPickerState::new(TzPickerTarget::Clock));
+            self.want_quit = true;
+        }
+    }
+
+    fn draw_pairs_tab(&mut self, ui: &mut egui::Ui) {
+        // ── Pairs list ────────────────────────────────────────────────────────
+        let mut remove_idx: Option<usize> = None;
+
+        if self.pairs.is_empty() {
+            ui.label(
+                RichText::new("no pairs added yet.")
+                    .font(FontId::monospace(10.0))
+                    .color(colors::GHOST),
+            );
+            ui.add_space(4.0);
+        } else {
+            for (i, sym) in self.pairs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("\u{2715}")
+                                    .font(FontId::monospace(9.0))
+                                    .color(colors::GHOST),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        remove_idx = Some(i);
+                    }
+                    ui.add_space(4.0);
+                    let display = rate::display_name_for_symbol(sym);
+                    ui.label(
+                        RichText::new(&display)
+                            .font(FontId::monospace(11.0))
+                            .color(colors::PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(format!("({})", sym))
+                            .font(FontId::monospace(9.0))
+                            .color(colors::GHOST),
+                    );
+                });
+                ui.add_space(2.0);
+            }
         }
 
-        ui.add_space(12.0);
+        if let Some(idx) = remove_idx {
+            let sym = self.pairs.remove(idx);
+            self.positions.remove(&sym);
+            self.shown.remove(&sym);
+            *self.pairs_arc.lock().unwrap() = self.pairs.clone();
+            self.rates.lock().unwrap().remove(&sym);
+            self.config_dirty = true;
+        }
 
-        // ── APPEARANCE ────────────────────────────────────────────────────────
-        ui.label(
-            RichText::new("APPEARANCE").font(FontId::monospace(9.0)).color(colors::GHOST),
-        );
-        ui.add(egui::Separator::default().spacing(6.0));
+        ui.add_space(6.0);
 
+        // ── Add pair input ────────────────────────────────────────────────────
+        //
+        //  [_____________] [Add]
+        //  validating... / error message
+
+        let is_validating = self.pending_validation.is_some();
+
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                !is_validating,
+                egui::TextEdit::singleline(&mut self.new_pair_input)
+                    .hint_text("e.g. BTC-USD")
+                    .desired_width(150.0)
+                    .font(FontId::monospace(10.0)),
+            );
+
+            let can_add = !is_validating && !self.new_pair_input.trim().is_empty();
+            if ui
+                .add_enabled(
+                    can_add,
+                    egui::Button::new(
+                        RichText::new("Add").font(FontId::monospace(10.0)).color(
+                            if can_add { colors::PRIMARY } else { colors::GHOST },
+                        ),
+                    )
+                    .frame(true),
+                )
+                .clicked()
+            {
+                let sym = self.new_pair_input.trim().to_uppercase();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sym_clone = sym.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(rate::validate_symbol(&sym_clone));
+                });
+                self.pending_validation = Some(PendingValidation { symbol: sym, rx });
+                self.validation_error = None;
+            }
+        });
+
+        if is_validating {
+            ui.label(
+                RichText::new("validating\u{2026}")
+                    .font(FontId::monospace(10.0))
+                    .color(colors::GHOST),
+            );
+        }
+
+        // Dismiss error after 3 seconds
+        if let Some((msg, ts)) = &self.validation_error {
+            if ts.elapsed().as_secs() < 3 {
+                let msg = msg.clone();
+                ui.label(
+                    RichText::new(msg).font(FontId::monospace(10.0)).color(colors::ERROR),
+                );
+            } else {
+                self.validation_error = None;
+            }
+        }
+    }
+
+    fn draw_converter_tab(&mut self, ui: &mut egui::Ui) {
+        self.converter.draw(ui, &self.rates_snapshot);
+    }
+
+    fn draw_appearance_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Opacity").font(FontId::monospace(10.0)).color(colors::DIM),
@@ -174,45 +372,58 @@ impl TimeZoneApp {
                 self.config_dirty = true;
             }
         });
+    }
+}
 
-        ui.add_space(12.0);
+// ── Thread shutdown on drop ───────────────────────────────────────────────────
 
-        // ── CONVERTER ─────────────────────────────────────────────────────────
-        ui.label(
-            RichText::new("CONVERTER").font(FontId::monospace(9.0)).color(colors::GHOST),
-        );
-        ui.add(egui::Separator::default().spacing(6.0));
-
-        // converter.draw() returns Some(target) when the user clicks a From/To button
-        if let Some(target) = self.converter.draw(ui) {
-            self.picker = Some(TzPickerState::new(target));
-        }
-
-        ui.add_space(16.0);
-        ui.add(egui::Separator::default().spacing(6.0));
-
-        // ── QUIT ──────────────────────────────────────────────────────────────
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new("Quit").font(FontId::monospace(10.0)).color(colors::ERROR),
-                )
-                .frame(true),
-            )
-            .clicked()
-        {
-            self.want_quit = true;
+impl Drop for HRateApp {
+    fn drop(&mut self) {
+        self.poller_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.poller_handle.take() {
+            let _ = handle.join();
         }
     }
 }
 
 // ── eframe::App ───────────────────────────────────────────────────────────────
 
-impl eframe::App for TimeZoneApp {
+impl eframe::App for HRateApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
-        // Root window: invisible 1×1 host for child viewports
+        // Refresh rates snapshot (non-blocking)
+        if let Ok(map) = self.rates.try_lock() {
+            self.rates_snapshot = map.clone();
+        }
+
+        // Poll pending symbol validation result
+        if let Some(pending) = &self.pending_validation
+            && let Ok(valid) = pending.rx.try_recv()
+        {
+            let sym = pending.symbol.clone();
+            self.pending_validation = None;
+
+            if valid {
+                // Insert placeholder so the card shows loading immediately
+                self.rates
+                    .lock()
+                    .unwrap()
+                    .entry(sym.clone())
+                    .or_insert_with(|| rate::RateEntry::placeholder(&sym));
+                self.pairs.push(sym.clone());
+                *self.pairs_arc.lock().unwrap() = self.pairs.clone();
+                self.new_pair_input.clear();
+                self.config_dirty = true;
+            } else {
+                self.validation_error = Some((
+                    format!("'{}' not found on Yahoo Finance", sym),
+                    Instant::now(),
+                ));
+            }
+        }
+
+        // Invisible 1×1 root host for child viewports
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT))
             .show(ctx, |_ui| {});
@@ -226,48 +437,51 @@ impl eframe::App for TimeZoneApp {
             }
         }
 
-        let now_utc = chrono::Utc::now();
-        let n = self.clocks.len();
+        let n = self.pairs.len();
         let mut open_settings = false;
-        // Position updates collected outside viewport closures to avoid borrow conflicts.
         let mut pos_updates: Vec<(String, egui::Pos2)> = Vec::new();
 
-        // ── City card viewports ───────────────────────────────────────────────
+        // ── Rate card viewports ───────────────────────────────────────────────
         //
-        //  Each city is an independent OS window (immediate viewport).
+        //  Each pair is an independent OS window (immediate viewport).
         //  Positions are applied via with_position() on first render only;
         //  after that the OS manages the window and we just read the position.
         //
-        //  ┌──────────────────────┐
-        //  │ Shanghai    Mar 20   │  ← city + date  DIM 10px
-        //  │ 14:30                │  ← time         PRIMARY 20px
-        //  └──────────────────────┘
+        //  ┌────────────────────────┐
+        //  │ BTC/USD      +2.3%     │  ← display_name (DIM) + change% (GREEN/RED/GHOST)
+        //  │ 67,340                 │  ← price (PRIMARY 20px)
+        //  └────────────────────────┘
 
         for i in 0..n {
-            let tz_name = self.clocks[i].tz_name.clone();
-            let tz: Option<Tz> = tz_name.parse().ok();
+            let sym = self.pairs[i].clone();
+            let _card = RateCard::new(&sym);
 
-            let (time_str, date_str) = tz.as_ref().map_or(
-                ("??:??".to_string(), "---".to_string()),
-                |tz| {
-                    let dt: DateTime<Tz> = now_utc.with_timezone(tz);
-                    (dt.format("%H:%M").to_string(), format!("{} {}", dt.format("%b"), dt.day()))
-                },
-            );
+            let entry = self.rates_snapshot.get(&sym);
+            let display_name = entry
+                .map(|e| e.display_name.clone())
+                .unwrap_or_else(|| rate::display_name_for_symbol(&sym));
 
-            let city = city_name(&tz_name);
-            let vp_id = egui::ViewportId::from_hash_of(&tz_name);
+            let (price_str, price_color, change_str, change_color) = entry
+                .map(Self::card_display)
+                .unwrap_or_else(|| {
+                    (
+                        "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}".to_string(),
+                        colors::GHOST,
+                        "\u{00B7}\u{00B7}\u{00B7}".to_string(),
+                        colors::GHOST,
+                    )
+                });
 
-            // `shown` tracks whether with_position() has been applied this session.
-            let first_render = !self.shown.contains(&tz_name);
+            let vp_id = egui::ViewportId::from_hash_of(&sym);
+            let first_render = !self.shown.contains(&sym);
             if first_render {
-                self.shown.insert(tz_name.clone());
+                self.shown.insert(sym.clone());
             }
 
             let apply_pos = if first_render {
-                Some(self.positions.get(&tz_name).copied().unwrap_or_else(|| {
+                Some(self.positions.get(&sym).copied().unwrap_or_else(|| {
                     let p = egui::pos2(60.0, 60.0 + i as f32 * (CARD_H + CARD_GAP));
-                    self.positions.insert(tz_name.clone(), p);
+                    self.positions.insert(sym.clone(), p);
                     self.config_dirty = true;
                     p
                 }))
@@ -276,7 +490,7 @@ impl eframe::App for TimeZoneApp {
             };
 
             let mut vb = egui::ViewportBuilder::default()
-                .with_title(city.as_str())
+                .with_title(display_name.as_str())
                 .with_decorations(false)
                 .with_transparent(true)
                 .with_always_on_top()
@@ -289,10 +503,18 @@ impl eframe::App for TimeZoneApp {
             }
 
             let mut tracked_pos: Option<egui::Pos2> = None;
+            let opacity = self.opacity;
 
             ctx.show_viewport_immediate(vp_id, vb, |ctx, _class| {
-                let (double_clicked, pos) =
-                    clock::draw_card_content(ctx, &city, &time_str, &date_str, self.opacity);
+                let (double_clicked, pos) = clock::draw_card_content(
+                    ctx,
+                    &display_name,
+                    &price_str,
+                    &change_str,
+                    change_color,
+                    price_color,
+                    opacity,
+                );
                 if double_clicked {
                     open_settings = true;
                 }
@@ -300,14 +522,14 @@ impl eframe::App for TimeZoneApp {
             });
 
             if let Some(p) = tracked_pos {
-                pos_updates.push((tz_name, p));
+                pos_updates.push((sym, p));
             }
         }
 
         // Apply position updates — persist config if anything moved
-        for (tz_name, new_pos) in pos_updates {
-            if self.positions.get(&tz_name) != Some(&new_pos) {
-                self.positions.insert(tz_name, new_pos);
+        for (sym, new_pos) in pos_updates {
+            if self.positions.get(&sym) != Some(&new_pos) {
+                self.positions.insert(sym, new_pos);
                 self.config_dirty = true;
             }
         }
@@ -331,8 +553,8 @@ impl eframe::App for TimeZoneApp {
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("settings"),
                 egui::ViewportBuilder::default()
-                    .with_title("TimeZone — Settings")
-                    .with_inner_size([340.0, 500.0])
+                    .with_title("H-Rate — Settings")
+                    .with_inner_size([320.0, 480.0])
                     .with_resizable(false)
                     .with_always_on_top()
                     .with_taskbar(false),
@@ -355,32 +577,6 @@ impl eframe::App for TimeZoneApp {
                         .show(ctx, |ui| {
                             self.draw_settings_ui(ui);
                         });
-
-                    // Picker window floats within the settings viewport.
-                    // Collect result first to drop the picker borrow before mutating app state.
-                    let picker_result =
-                        self.picker.as_mut().map(|p| (p.target, p.draw_window(ctx)));
-
-                    if let Some((target, (chosen, close))) = picker_result {
-                        if let Some(tz) = chosen {
-                            match target {
-                                TzPickerTarget::Clock => {
-                                    self.positions.remove(&tz);
-                                    self.clocks.push(ClockEntry::new(&tz));
-                                    self.config_dirty = true;
-                                }
-                                TzPickerTarget::ConverterFrom => {
-                                    self.converter.from_tz = tz;
-                                }
-                                TzPickerTarget::ConverterTo => {
-                                    self.converter.to_tz = tz;
-                                }
-                            }
-                        }
-                        if close {
-                            self.picker = None;
-                        }
-                    }
                 },
             );
 

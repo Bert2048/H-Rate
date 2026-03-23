@@ -1,14 +1,13 @@
 [package]
-name = "timezone-tool"
+name = "h-rate"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 eframe = { version = "0.31", features = ["default"] }
 egui = "0.31"
-chrono = { version = "0.4", features = ["clock"] }
-chrono-tz = "0.10"
-fuzzy-matcher = "0.3"
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
 dirs = "5"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

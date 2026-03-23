@@ -5,10 +5,9 @@ mod clock;
 mod colors;
 mod config;
 mod converter;
-mod helpers;
-mod picker;
+mod rate;
 
-const APP_NAME: &str = "H-TimeZone";
+const APP_NAME: &str = "H-Rate";
 
 fn main() -> eframe::Result {
     let transparent = !std::env::args().any(|a| a == "--no-transparency");
@@ -33,7 +32,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |_cc| Ok(Box::new(app::TimeZoneApp::new(quit_id, settings_id)))),
+        Box::new(move |_cc| Ok(Box::new(app::HRateApp::new(quit_id, settings_id)))),
     )
 }
 
@@ -53,7 +52,6 @@ fn setup_tray() -> (String, String) {
     tray_menu.append(&settings_item).ok();
     tray_menu.append(&quit_item).ok();
 
-    // Load tray icon from the embedded ICO file.
     let icon = {
         let bytes = include_bytes!("../res/htz.ico");
         let img = image::load_from_memory(bytes)
