@@ -5,7 +5,7 @@ use crate::colors;
 // ── Card viewport dimensions ──────────────────────────────────────────────────
 
 pub const CARD_W: f32 = 160.0; // wider than original 128px to fit crypto prices
-pub const CARD_H: f32 = 48.0;
+pub const CARD_H: f32 = 60.0; // tall enough for two text rows (10px name + 20px price)
 pub const CARD_GAP: f32 = 6.0;
 
 // ── RateCard ──────────────────────────────────────────────────────────────────
