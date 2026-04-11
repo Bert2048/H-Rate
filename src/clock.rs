@@ -1,11 +1,11 @@
-use egui::{Color32, FontId, RichText};
+use egui::{Align2, Color32, FontId, pos2};
 
 use crate::colors;
 
 // ── Card viewport dimensions ──────────────────────────────────────────────────
 
-pub const CARD_W: f32 = 160.0; // wider than original 128px to fit crypto prices
-pub const CARD_H: f32 = 60.0; // tall enough for two text rows (10px name + 20px price)
+pub const CARD_W: f32 = 160.0;
+pub const CARD_H: f32 = 64.0; // 8 top + 14 name + 4 gap + 24 price + 14 spare
 pub const CARD_GAP: f32 = 6.0;
 
 // ── RateCard ──────────────────────────────────────────────────────────────────
@@ -27,21 +27,16 @@ impl RateCard {
 
 /// Draw the contents of a rate card inside its viewport.
 ///
-/// Layout:
-/// ```text
-/// ┌────────────────────────┐
-/// │ BTC/USD      +2.3%     │  ← display_name (DIM) + change_str (change_color)
-/// │ 67,340                 │  ← price_str (price_color; dimmed when stale)
-/// └────────────────────────┘
-/// ```
+/// Uses `Painter::text()` to position both rows at exact pixel coordinates,
+/// bypassing egui's layout engine (which caused the price row to be clipped
+/// when nested `right_to_left` consumed all available height).
 ///
-/// State matrix (caller computes colors / strings):
+/// Layout (all values in logical pixels / points):
 /// ```text
-/// live:              change_color=GREEN/RED/GHOST, price_color=PRIMARY
-/// offline (recent):  change_str="offline", change_color=GHOST, price_color=DIM
-/// offline (>24h):    change_str="offline", change_color=GHOST, price_color=extra_dim(DIM,0.40)
-/// loading:           change_str="···",     change_color=GHOST, price_color=GHOST
-///                    price_str="──────"
+/// ┌────────────────────────────────────────┐
+/// │ BTC/USD                        +2.3%   │  y = top + 8  (10pt)
+/// │ 67,340                                 │  y = top + 26 (20pt)
+/// └────────────────────────────────────────┘
 /// ```
 ///
 /// Returns `(double_clicked, current_window_pos)`.
@@ -61,12 +56,10 @@ pub fn draw_card_content(
         .frame(
             egui::Frame::new()
                 .fill(colors::card_bg(opacity))
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin { left: 10, right: 8, top: 5, bottom: 5 }),
+                .corner_radius(egui::CornerRadius::same(10)),
         )
         .show(ctx, |ui| {
             ui.style_mut().interaction.selectable_labels = false;
-            ui.spacing_mut().item_spacing.y = 2.0;
 
             let card_resp = ui.interact(
                 ui.max_rect(),
@@ -80,36 +73,33 @@ pub fn draw_card_content(
                 double_clicked = true;
             }
 
-            // Row 1: pair name (left) + change% / status (right)
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(display_name)
-                            .font(FontId::monospace(10.0))
-                            .color(colors::DIM),
-                    )
-                    .selectable(false),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(change_str)
-                                .font(FontId::monospace(10.0))
-                                .color(change_color),
-                        )
-                        .selectable(false),
-                    );
-                });
-            });
+            let painter = ui.painter();
+            let r = ui.max_rect();
 
-            // Row 2: price (large, left-aligned)
-            ui.add(
-                egui::Label::new(
-                    RichText::new(price_str)
-                        .font(FontId::monospace(20.0))
-                        .color(price_color),
-                )
-                .selectable(false),
+            // Row 1 — name (left) at top + 8, change% (right) at same y
+            let name_y = r.min.y + 8.0;
+            painter.text(
+                pos2(r.min.x + 10.0, name_y),
+                Align2::LEFT_TOP,
+                display_name,
+                FontId::monospace(10.0),
+                colors::DIM,
+            );
+            painter.text(
+                pos2(r.max.x - 8.0, name_y),
+                Align2::RIGHT_TOP,
+                change_str,
+                FontId::monospace(10.0),
+                change_color,
+            );
+
+            // Row 2 — price (left) at top + 26
+            painter.text(
+                pos2(r.min.x + 10.0, r.min.y + 26.0),
+                Align2::LEFT_TOP,
+                price_str,
+                FontId::monospace(20.0),
+                price_color,
             );
         });
 

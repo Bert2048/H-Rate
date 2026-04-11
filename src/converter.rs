@@ -45,28 +45,35 @@ impl ConverterState {
             self.do_convert(rates);
         }
 
+        // Snapshot state before drawing to detect changes for auto-convert
+        let prev_from = self.from_symbol.clone();
+        let prev_to = self.to_symbol.clone();
+        let prev_amount = self.amount_str.clone();
+
         ui.add_space(4.0);
 
-        // FROM dropdown
+        // FROM dropdown — shows human-readable display name
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("From:").font(FontId::monospace(10.0)).color(colors::DIM),
             );
             let mut symbols: Vec<String> = rates.keys().cloned().collect();
             symbols.sort();
+            let from_display = rate::display_name_for_symbol(&self.from_symbol);
             egui::ComboBox::from_id_salt("conv_from")
                 .selected_text(
-                    RichText::new(&self.from_symbol)
+                    RichText::new(&from_display)
                         .font(FontId::monospace(10.0))
                         .color(colors::PRIMARY),
                 )
-                .width(130.0)
+                .width(140.0)
                 .show_ui(ui, |ui| {
                     for sym in &symbols {
+                        let display = rate::display_name_for_symbol(sym);
                         ui.selectable_value(
                             &mut self.from_symbol,
                             sym.clone(),
-                            RichText::new(sym)
+                            RichText::new(&display)
                                 .font(FontId::monospace(10.0))
                                 .color(colors::DIM),
                         );
@@ -81,39 +88,54 @@ impl ConverterState {
             ui.label(
                 RichText::new("Amount:").font(FontId::monospace(10.0)).color(colors::DIM),
             );
-            let resp = ui.add(
+            ui.add(
                 egui::TextEdit::singleline(&mut self.amount_str)
                     .desired_width(90.0)
                     .font(FontId::monospace(11.0)),
             );
-            if resp.changed() {
-                self.result = None;
-                self.error = None;
+        });
+
+        ui.add_space(4.0);
+
+        // ⇄ Swap From ↔ To
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("⇄  swap").font(FontId::monospace(9.0)).color(colors::DIM),
+                    )
+                    .frame(true),
+                )
+                .clicked()
+            {
+                std::mem::swap(&mut self.from_symbol, &mut self.to_symbol);
             }
         });
 
-        ui.add_space(2.0);
+        ui.add_space(4.0);
 
-        // TO dropdown
+        // TO dropdown — shows human-readable display name
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("   To:").font(FontId::monospace(10.0)).color(colors::DIM),
             );
             let mut symbols: Vec<String> = rates.keys().cloned().collect();
             symbols.sort();
+            let to_display = rate::display_name_for_symbol(&self.to_symbol);
             egui::ComboBox::from_id_salt("conv_to")
                 .selected_text(
-                    RichText::new(&self.to_symbol)
+                    RichText::new(&to_display)
                         .font(FontId::monospace(10.0))
                         .color(colors::PRIMARY),
                 )
-                .width(130.0)
+                .width(140.0)
                 .show_ui(ui, |ui| {
                     for sym in &symbols {
+                        let display = rate::display_name_for_symbol(sym);
                         ui.selectable_value(
                             &mut self.to_symbol,
                             sym.clone(),
-                            RichText::new(sym)
+                            RichText::new(&display)
                                 .font(FontId::monospace(10.0))
                                 .color(colors::DIM),
                         );
@@ -130,6 +152,15 @@ impl ConverterState {
             rates.get(&self.to_symbol).map(|e| e.price > 0.0).unwrap_or(false);
         let data_ready = from_ready && to_ready;
 
+        // Auto-convert when any input changes
+        let changed = self.from_symbol != prev_from
+            || self.to_symbol != prev_to
+            || self.amount_str != prev_amount;
+        if changed && data_ready {
+            self.do_convert(rates);
+        }
+
+        // Manual convert button (always available as a fallback)
         if data_ready {
             if ui
                 .add(
@@ -175,6 +206,14 @@ impl ConverterState {
                     RichText::new(result).font(FontId::monospace(13.0)).color(colors::GOLD),
                 );
             });
+            // Route hint
+            let from_display = rate::display_name_for_symbol(&self.from_symbol);
+            let to_display = rate::display_name_for_symbol(&self.to_symbol);
+            ui.label(
+                RichText::new(format!("{from_display} → {to_display}"))
+                    .font(FontId::monospace(8.0))
+                    .color(colors::GHOST),
+            );
         }
 
         if let Some(err) = &self.error {

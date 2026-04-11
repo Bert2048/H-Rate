@@ -36,6 +36,8 @@ pub struct RateEntry {
     pub usd_is_quote: bool,
     /// Unix timestamp of the last *successful* fetch (0 = never fetched).
     pub last_updated: u64,
+    /// Last fetch error message (cleared on success).
+    pub last_error: Option<String>,
 }
 
 impl RateEntry {
@@ -48,6 +50,7 @@ impl RateEntry {
             stale: true,
             usd_is_quote: usd_is_quote_for_symbol(symbol),
             last_updated: 0,
+            last_error: None,
         }
     }
 }
@@ -77,12 +80,24 @@ pub fn display_name_for_symbol(symbol: &str) -> String {
 /// - `BTC-USD`  → `true`  (price in USD per BTC)
 /// - `EURUSD=X` → `true`  (price in USD per EUR)
 /// - `USDCNY=X` → `false` (price in CNY per USD)
+/// - `CADCNY=X` → `false` (neither side is USD; treated as USD-base so
+///   the converter skips it cleanly — display is unaffected)
 pub fn usd_is_quote_for_symbol(symbol: &str) -> bool {
     if symbol.ends_with("-USD") {
         return true;
     }
-    if let Some(base) = symbol.strip_suffix("=X") {
-        return !base.starts_with("USD");
+    if let Some(base6) = symbol.strip_suffix("=X") {
+        if base6.len() == 6 {
+            let quote = &base6[3..];
+            // USD on the right  → e.g. EURUSD, GBPUSD, AUDUSD
+            if quote == "USD" {
+                return true;
+            }
+            // USD on the left   → e.g. USDCNY, USDJPY, USDCAD
+            // Cross-rate (no USD at all) → e.g. CADCNY: treat as usd_is_quote=false
+            // so the converter math path at least doesn't produce nonsense
+            return false;
+        }
     }
     true
 }
@@ -353,6 +368,7 @@ pub fn load_cache() -> HashMap<String, RateEntry> {
                 change_pct: e.change_pct,
                 stale: true, // cache entries start stale; cleared on first successful fetch
                 last_updated: e.last_updated,
+                last_error: None,
             };
             (e.symbol, entry)
         })
@@ -391,14 +407,16 @@ fn save_cache(map: &HashMap<String, RateEntry>) {
 ///   read pairs list (under lock, then release)
 ///   for each symbol: fetch → update RateMap
 ///   save cache (once per cycle)
-///   sleep 60s in 500ms steps (checks stop flag frequently)
+///   sleep 60s in 500ms steps (checks stop/refresh flags frequently)
 /// ```
 ///
 /// Switches from Yahoo to Fallback after 3 consecutive all-fail cycles.
+/// Set `refresh_now` to skip the sleep and fetch immediately.
 pub fn start_poller(
     pairs: Arc<Mutex<Vec<String>>>,
     rates: RateMap,
     stop: Arc<AtomicBool>,
+    refresh_now: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut consecutive_all_fail: u32 = 0;
@@ -424,13 +442,16 @@ pub fn start_poller(
                         entry.change_pct = compute_change_pct(price, prev_close);
                         entry.stale = false;
                         entry.last_updated = now;
+                        entry.last_error = None;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        eprintln!("[h-rate] fetch {symbol} failed: {e}");
                         let mut map = rates.lock().unwrap();
                         let entry = map
                             .entry(symbol.clone())
                             .or_insert_with(|| RateEntry::placeholder(symbol));
                         entry.stale = true;
+                        entry.last_error = Some(e);
                     }
                 }
             }
@@ -451,10 +472,13 @@ pub fn start_poller(
                 save_cache(&map);
             }
 
-            // Sleep 60s in short steps so stop flag is checked promptly
+            // Sleep 60s in short steps; bail early if stop or refresh_now is set
             for _ in 0..120 {
                 if stop.load(Ordering::Relaxed) {
                     return;
+                }
+                if refresh_now.swap(false, Ordering::Relaxed) {
+                    break; // skip rest of sleep, fetch immediately
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -467,6 +491,29 @@ pub fn start_poller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── live network fetch (run with: cargo test -- --ignored) ────────────────
+
+    #[test]
+    #[ignore]
+    fn live_fetch_btc_usd() {
+        let result = fetch_yahoo("BTC-USD");
+        println!("BTC-USD: {:?}", result);
+        assert!(result.is_ok(), "fetch failed: {:?}", result);
+        let (price, prev) = result.unwrap();
+        assert!(price > 1000.0, "price too low: {price}");
+        assert!(prev > 0.0, "prev_close is 0");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_fetch_usdcny() {
+        let result = fetch_yahoo("USDCNY=X");
+        println!("USDCNY=X: {:?}", result);
+        assert!(result.is_ok(), "fetch failed: {:?}", result);
+        let (price, _) = result.unwrap();
+        assert!(price > 5.0 && price < 10.0, "unexpected rate: {price}");
+    }
 
     // ── display_name_for_symbol ───────────────────────────────────────────────
 

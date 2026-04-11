@@ -44,6 +44,8 @@ pub struct HRateApp {
     rates_snapshot: HashMap<String, rate::RateEntry>,
     /// Stop flag for the poller thread.
     poller_stop: Arc<AtomicBool>,
+    /// Set to true to wake the poller and fetch immediately.
+    refresh_now: Arc<AtomicBool>,
     /// Handle to join the poller on drop.
     poller_handle: Option<std::thread::JoinHandle<()>>,
     /// In-flight symbol validation (validate-on-add).
@@ -85,10 +87,12 @@ impl HRateApp {
         let rates_snapshot = rates.lock().unwrap().clone();
         let pairs_arc = Arc::new(Mutex::new(cfg.pairs.clone()));
         let poller_stop = Arc::new(AtomicBool::new(false));
+        let refresh_now = Arc::new(AtomicBool::new(false));
         let poller_handle = rate::start_poller(
             pairs_arc.clone(),
             rates.clone(),
             poller_stop.clone(),
+            refresh_now.clone(),
         );
 
         let positions = cfg
@@ -103,6 +107,7 @@ impl HRateApp {
             rates,
             rates_snapshot,
             poller_stop,
+            refresh_now,
             poller_handle: Some(poller_handle),
             pending_validation: None,
             new_pair_input: String::new(),
@@ -200,9 +205,14 @@ impl HRateApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(label).font(FontId::monospace(9.0)).color(color),
+                            RichText::new(label).font(FontId::monospace(11.0)).color(color),
                         )
-                        .frame(active),
+                        .fill(if active {
+                            egui::Color32::from_rgba_unmultiplied(55, 40, 18, 200)
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .frame(true),
                     )
                     .clicked()
                 {
@@ -256,9 +266,9 @@ impl HRateApp {
                             egui::Button::new(
                                 RichText::new("\u{2715}")
                                     .font(FontId::monospace(9.0))
-                                    .color(colors::GHOST),
+                                    .color(colors::ERROR),
                             )
-                            .frame(false),
+                            .frame(true),
                         )
                         .clicked()
                     {
@@ -271,12 +281,33 @@ impl HRateApp {
                             .font(FontId::monospace(11.0))
                             .color(colors::PRIMARY),
                     );
+
+                    // Status indicator
+                    let (status_text, status_color) =
+                        match self.rates_snapshot.get(sym) {
+                            None => ("●", colors::GHOST),
+                            Some(e) if e.price == 0.0 => ("●", colors::GHOST),
+                            Some(e) if e.stale => ("●", colors::ERROR),
+                            Some(_) => ("●", colors::GREEN),
+                        };
                     ui.label(
-                        RichText::new(format!("({})", sym))
+                        RichText::new(status_text)
                             .font(FontId::monospace(9.0))
-                            .color(colors::GHOST),
+                            .color(status_color),
                     );
                 });
+
+                // Show last error if fetch failed
+                if let Some(entry) = self.rates_snapshot.get(sym)
+                    && entry.stale
+                    && let Some(err) = &entry.last_error
+                {
+                    ui.label(
+                        RichText::new(format!("  \u{21b3} {}", err))
+                            .font(FontId::monospace(8.0))
+                            .color(colors::ERROR),
+                    );
+                }
                 ui.add_space(2.0);
             }
         }
@@ -290,7 +321,44 @@ impl HRateApp {
             self.config_dirty = true;
         }
 
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+
+        // ── Refresh button + last-updated hint ────────────────────────────────
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(
+                    RichText::new("Refresh Now")
+                        .font(FontId::monospace(9.0))
+                        .color(colors::PRIMARY),
+                ))
+                .clicked()
+            {
+                self.refresh_now.store(true, Ordering::Relaxed);
+            }
+
+            // Show age of most-recently updated pair
+            let newest = self
+                .rates_snapshot
+                .values()
+                .filter(|e| e.last_updated > 0)
+                .map(|e| e.last_updated)
+                .max();
+            if let Some(ts) = newest {
+                let age = rate::unix_now().saturating_sub(ts);
+                let age_str = if age < 60 {
+                    format!("{}s ago", age)
+                } else {
+                    format!("{}m ago", age / 60)
+                };
+                ui.label(
+                    RichText::new(format!("updated {age_str}"))
+                        .font(FontId::monospace(9.0))
+                        .color(colors::GHOST),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
 
         // ── Add pair input ────────────────────────────────────────────────────
         //
@@ -298,17 +366,21 @@ impl HRateApp {
         //  validating... / error message
 
         let is_validating = self.pending_validation.is_some();
+        let can_add = !is_validating && !self.new_pair_input.trim().is_empty();
+        let mut trigger_add = false;
 
         ui.horizontal(|ui| {
-            ui.add_enabled(
+            let text_resp = ui.add_enabled(
                 !is_validating,
                 egui::TextEdit::singleline(&mut self.new_pair_input)
                     .hint_text("e.g. BTC-USD")
                     .desired_width(150.0)
                     .font(FontId::monospace(10.0)),
             );
+            if text_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_add {
+                trigger_add = true;
+            }
 
-            let can_add = !is_validating && !self.new_pair_input.trim().is_empty();
             if ui
                 .add_enabled(
                     can_add,
@@ -321,16 +393,20 @@ impl HRateApp {
                 )
                 .clicked()
             {
-                let sym = self.new_pair_input.trim().to_uppercase();
-                let (tx, rx) = std::sync::mpsc::channel();
-                let sym_clone = sym.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(rate::validate_symbol(&sym_clone));
-                });
-                self.pending_validation = Some(PendingValidation { symbol: sym, rx });
-                self.validation_error = None;
+                trigger_add = true;
             }
         });
+
+        if trigger_add {
+            let sym = self.new_pair_input.trim().to_uppercase();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let sym_clone = sym.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(rate::validate_symbol(&sym_clone));
+            });
+            self.pending_validation = Some(PendingValidation { symbol: sym, rx });
+            self.validation_error = None;
+        }
 
         if is_validating {
             ui.label(
@@ -554,12 +630,12 @@ impl eframe::App for HRateApp {
                 egui::ViewportId::from_hash_of("settings"),
                 egui::ViewportBuilder::default()
                     .with_title("H-Rate — Settings")
-                    .with_inner_size([320.0, 480.0])
+                    .with_inner_size([340.0, 480.0])
                     .with_resizable(false)
                     .with_always_on_top()
                     .with_taskbar(false),
                 |ctx, _class| {
-                    if ctx.input(|i| i.viewport().close_requested()) {
+                    if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
                         close_settings = true;
                     }
 

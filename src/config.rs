@@ -19,10 +19,23 @@ fn default_opacity() -> f32 {
 }
 
 fn default_pairs() -> Vec<String> {
-    ["BTC-USD", "ETH-USD", "USDCNY=X", "EURUSD=X"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+    [
+        // Crypto
+        "BTC-USD",
+        "ETH-USD",
+        // CAD pairs (user-requested)
+        "USDCAD=X", // USD/CAD — how many loonies per dollar
+        "CADCNY=X", // CAD/CNY cross-rate
+        // Major forex
+        "USDCNY=X", // USD/CNY
+        "EURUSD=X", // EUR/USD
+        "GBPUSD=X", // GBP/USD
+        "USDJPY=X", // USD/JPY
+        "AUDUSD=X", // AUD/USD
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 impl Default for Config {
