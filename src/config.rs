@@ -12,10 +12,17 @@ pub struct Config {
     /// Card background opacity 0.0–1.0 (default 0.70).
     #[serde(default = "default_opacity")]
     pub opacity: f32,
+    /// Card text opacity 0.0–1.0 (default 1.0).
+    #[serde(default = "default_text_opacity")]
+    pub text_opacity: f32,
 }
 
 fn default_opacity() -> f32 {
     0.70
+}
+
+fn default_text_opacity() -> f32 {
+    1.0
 }
 
 fn default_pairs() -> Vec<String> {
@@ -44,6 +51,7 @@ impl Default for Config {
             pairs: default_pairs(),
             positions: HashMap::new(),
             opacity: default_opacity(),
+            text_opacity: default_text_opacity(),
         }
     }
 }

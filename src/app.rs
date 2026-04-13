@@ -62,7 +62,10 @@ pub struct HRateApp {
     /// Symbols that have had `with_position()` applied this session.
     shown: HashSet<String>,
     opacity: f32,
+    text_opacity: f32,
     config_dirty: bool,
+    /// Frames remaining to call DWM transparency fix (Windows only).
+    dwm_pending: u8,
     want_quit: bool,
     quit_id: String,
     settings_id: String,
@@ -118,7 +121,9 @@ impl HRateApp {
             positions,
             shown: HashSet::new(),
             opacity: cfg.opacity,
+            text_opacity: cfg.text_opacity,
             config_dirty: false,
+            dwm_pending: 3,
             want_quit: false,
             quit_id,
             settings_id,
@@ -132,6 +137,7 @@ impl HRateApp {
             pairs: self.pairs.clone(),
             positions,
             opacity: self.opacity,
+            text_opacity: self.text_opacity,
         });
         self.config_dirty = false;
     }
@@ -436,11 +442,11 @@ impl HRateApp {
     fn draw_appearance_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Opacity").font(FontId::monospace(10.0)).color(colors::DIM),
+                RichText::new("Card BG  ").font(FontId::monospace(10.0)).color(colors::DIM),
             );
             let prev = self.opacity;
             ui.add(
-                egui::Slider::new(&mut self.opacity, 0.1_f32..=1.0_f32)
+                egui::Slider::new(&mut self.opacity, 0.0_f32..=1.0_f32)
                     .fixed_decimals(2)
                     .text(""),
             );
@@ -448,6 +454,60 @@ impl HRateApp {
                 self.config_dirty = true;
             }
         });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Text     ").font(FontId::monospace(10.0)).color(colors::DIM),
+            );
+            let prev = self.text_opacity;
+            ui.add(
+                egui::Slider::new(&mut self.text_opacity, 0.0_f32..=1.0_f32)
+                    .fixed_decimals(2)
+                    .text(""),
+            );
+            if (self.text_opacity - prev).abs() > 0.001 {
+                self.config_dirty = true;
+            }
+        });
+    }
+}
+
+// ── Windows DWM helper ────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+impl HRateApp {
+    /// Call DwmEnableBlurBehindWindow with DWM_BB_ENABLE + null region on every
+    /// top-level window belonging to this process.  This overrides winit's call
+    /// (DWM_BB_BLURREGION + empty rect) which prevents per-pixel alpha compositing
+    /// on certain Windows configurations.
+    fn apply_dwm_transparency() {
+        use windows_sys::Win32::{
+            Foundation::BOOL,
+            Graphics::Dwm::{DwmEnableBlurBehindWindow, DWM_BB_ENABLE, DWM_BLURBEHIND},
+            System::Threading::GetCurrentProcessId,
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId},
+        };
+
+        unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> BOOL {
+            let target_pid = lparam as u32;
+            let mut wpid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut wpid) };
+            if wpid == target_pid {
+                let bb = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE,
+                    fEnable: 1,
+                    hRgnBlur: 0,
+                    fTransitionOnMaximized: 0,
+                };
+                let _ = unsafe { DwmEnableBlurBehindWindow(hwnd, &bb) };
+            }
+            1
+        }
+
+        unsafe {
+            let pid = GetCurrentProcessId();
+            EnumWindows(Some(enum_cb), pid as isize);
+        }
     }
 }
 
@@ -465,8 +525,21 @@ impl Drop for HRateApp {
 // ── eframe::App ───────────────────────────────────────────────────────────────
 
 impl eframe::App for HRateApp {
+    /// Clear to fully transparent so per-pixel alpha blends against the desktop
+    /// via the DWM compositor on Windows. Without this, the default opaque
+    /// clear color prevents window transparency even when `with_transparent(true)`
+    /// is set on the viewport.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
+
+        // Child immediate viewports use `visuals.panel_fill` as their clear colour,
+        // so set it to TRANSPARENT. Every panel that needs a visible fill
+        // supplies its own explicit Frame::fill(), so nothing breaks.
+        ctx.style_mut(|s| s.visuals.panel_fill = egui::Color32::TRANSPARENT);
 
         // Refresh rates snapshot (non-blocking)
         if let Ok(map) = self.rates.try_lock() {
@@ -491,6 +564,7 @@ impl eframe::App for HRateApp {
                 *self.pairs_arc.lock().unwrap() = self.pairs.clone();
                 self.new_pair_input.clear();
                 self.config_dirty = true;
+                self.dwm_pending = self.dwm_pending.max(4);
             } else {
                 self.validation_error = Some((
                     format!("'{}' not found on Yahoo Finance", sym),
@@ -580,6 +654,7 @@ impl eframe::App for HRateApp {
 
             let mut tracked_pos: Option<egui::Pos2> = None;
             let opacity = self.opacity;
+            let text_opacity = self.text_opacity;
 
             ctx.show_viewport_immediate(vp_id, vb, |ctx, _class| {
                 let (double_clicked, pos) = clock::draw_card_content(
@@ -590,6 +665,7 @@ impl eframe::App for HRateApp {
                     change_color,
                     price_color,
                     opacity,
+                    text_opacity,
                 );
                 if double_clicked {
                     open_settings = true;
@@ -620,6 +696,17 @@ impl eframe::App for HRateApp {
 
         if self.want_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // ── Windows DWM per-pixel alpha fix ───────────────────────────────────
+        // winit calls DwmEnableBlurBehindWindow with DWM_BB_BLURREGION + a tiny
+        // empty region, which prevents correct per-pixel alpha compositing on some
+        // Windows configurations. We re-apply DWM_BB_ENABLE only (null region)
+        // for a few frames after startup / new viewport creation to override it.
+        #[cfg(windows)]
+        if self.dwm_pending > 0 {
+            Self::apply_dwm_transparency();
+            self.dwm_pending -= 1;
         }
 
         // ── Settings viewport ─────────────────────────────────────────────────

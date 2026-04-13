@@ -48,6 +48,7 @@ pub fn draw_card_content(
     change_color: Color32,
     price_color: Color32,
     opacity: f32,
+    text_opacity: f32,
 ) -> (bool, Option<egui::Pos2>) {
     let tracked_pos = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min));
     let mut double_clicked = false;
@@ -59,6 +60,7 @@ pub fn draw_card_content(
                 .corner_radius(egui::CornerRadius::same(10)),
         )
         .show(ctx, |ui| {
+            ui.set_opacity(text_opacity);
             ui.style_mut().interaction.selectable_labels = false;
 
             let card_resp = ui.interact(
